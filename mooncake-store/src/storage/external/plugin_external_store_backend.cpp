@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "device/accelerator_registry.h"
+#include "storage/external/external_store_plugin.h"
 
 namespace mooncake {
 namespace {
@@ -38,38 +39,92 @@ tl::expected<void, ErrorCode> Checked(int32_t status) {
 mc_store_string View(const std::string& value) {
     return {value.data(), value.size()};
 }
-}  // namespace
 
-struct ExternalStoreBackend::Task {
-    Task(SubmitEntry submit, size_t count)
-        : submit(submit),
-          entries(count, mc_store_result{MC_STORE_INTERNAL, 0}) {}
-    void* handle = nullptr;
-    SubmitEntry submit;
-    std::vector<mc_store_result> entries;
+class PluginExternalStoreBackend final : public ExternalStoreBackend {
+   public:
+    ~PluginExternalStoreBackend() override { (void)Shutdown(); }
+    tl::expected<void, ErrorCode> Init(const Options& options,
+                                       const TenantId& tenant) override;
+    tl::expected<void, ErrorCode> Shutdown() override;
+    tl::expected<TaskHandle, ErrorCode> BatchExistsAsync(
+        const std::vector<ObjectKey>& keys) override {
+        return Submit(&mc_store_plugin::exists_async, keys);
+    }
+    tl::expected<TaskHandle, ErrorCode> BatchRemoveAsync(
+        const std::vector<ObjectKey>& keys) override {
+        return Submit(&mc_store_plugin::remove_async, keys);
+    }
+    tl::expected<TaskHandle, ErrorCode> BatchGetAsync(
+        const std::vector<ObjectKey>& keys,
+        const std::vector<std::vector<Slice>>& targets) override {
+        return Submit(&mc_store_plugin::get_async, keys, &targets);
+    }
+    tl::expected<TaskHandle, ErrorCode> BatchPutAsync(
+        const std::vector<ObjectKey>& keys,
+        const std::vector<std::vector<Slice>>& sources) override {
+        return Submit(&mc_store_plugin::put_async, keys, &sources);
+    }
+    tl::expected<TaskHandle, ErrorCode> BatchGetRangesAsync(
+        const std::vector<ObjectKey>& keys,
+        const std::vector<std::vector<Slice>>& targets,
+        const std::vector<std::vector<size_t>>& source_offsets) override {
+        return Submit(&mc_store_plugin::get_ranges_async, keys, &targets,
+                      &source_offsets);
+    }
+    tl::expected<TaskHandle, ErrorCode> BatchPutRangesAsync(
+        const std::vector<ObjectKey>& keys,
+        const std::vector<std::vector<Slice>>& sources,
+        const std::vector<std::vector<size_t>>& target_offsets) override {
+        return Submit(&mc_store_plugin::put_ranges_async, keys, &sources,
+                      &target_offsets);
+    }
+    std::vector<tl::expected<void, ErrorCode>> Wait(
+        TaskHandle task, TaskOutput& output) override;
+    tl::expected<void, ErrorCode> RegisterMemory(
+        void* addr, size_t size, const std::string& location) override;
+    tl::expected<void, ErrorCode> UnregisterMemory(void* addr) override;
+
+   private:
+    // Table members identify operations even when a plugin shares a callback.
+    using SubmitEntry = mc_store_batch_fn mc_store_plugin::*;
+    struct Task {
+        Task(SubmitEntry submit, size_t count)
+            : submit(submit),
+              entries(count, mc_store_result{MC_STORE_INTERNAL, 0}) {}
+        void* handle = nullptr;
+        SubmitEntry submit;
+        std::vector<mc_store_result> entries;
+    };
+    void* library_ = nullptr;
+    const mc_store_plugin* api_ = nullptr;
+    void* instance_ = nullptr;
+    tl::expected<TaskHandle, ErrorCode> Submit(
+        SubmitEntry submit, const std::vector<ObjectKey>& keys,
+        const std::vector<std::vector<Slice>>* slices = nullptr,
+        const std::vector<std::vector<size_t>>* offsets = nullptr);
 };
 
-ExternalStoreBackend::~ExternalStoreBackend() { (void)Shutdown(); }
-
-tl::expected<std::shared_ptr<ExternalStoreBackend>, ErrorCode>
-ExternalStoreBackend::Open(const std::string& plugin_path,
-                           const std::string& config_path,
-                           const TenantId& tenant) {
+tl::expected<void, ErrorCode> PluginExternalStoreBackend::Init(
+    const Options& options, const TenantId& tenant) {
+    auto path = options.find("plugin_path");
+    auto config = options.find("config_path");
+    if (path == options.end() || config == options.end())
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    const auto& plugin_path = path->second;
+    const auto& config_path = config->second;
     if (plugin_path.find('/') == std::string::npos ||
         plugin_path.find('\0') != std::string::npos || config_path.empty() ||
         config_path.find('\0') != std::string::npos) {
         LOG(ERROR) << "External store requires a plugin path and config_path";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    auto backend =
-        std::shared_ptr<ExternalStoreBackend>(new ExternalStoreBackend);
-    backend->library_ = dlopen(plugin_path.c_str(), RTLD_NOW | RTLD_LOCAL);
-    if (!backend->library_) {
+    library_ = dlopen(plugin_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!library_) {
         LOG(ERROR) << "Cannot load " << plugin_path << ": " << dlerror();
         return tl::unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
     auto get_api = reinterpret_cast<decltype(&mooncake_external_store_get_api)>(
-        dlsym(backend->library_, "mooncake_external_store_get_api"));
+        dlsym(library_, "mooncake_external_store_get_api"));
     if (!get_api) {
         LOG(ERROR) << plugin_path << ": " << dlerror();
         return tl::unexpected(ErrorCode::NOT_SUPPORTED);
@@ -82,23 +137,22 @@ ExternalStoreBackend::Open(const std::string& plugin_path,
         LOG(ERROR) << plugin_path << " has an incomplete external store API";
         return tl::unexpected(ErrorCode::NOT_SUPPORTED);
     }
-    backend->api_ = api;
+    api_ = api;
     char detail[512]{};
-    const auto status =
-        api->create(View(tenant.value()), config_path.c_str(),
-                    &backend->instance_, detail, sizeof(detail));
+    const auto status = api->create(View(tenant.value()), config_path.c_str(),
+                                    &instance_, detail, sizeof(detail));
     detail[sizeof(detail) - 1] = '\0';
-    if (status != MC_STORE_OK || !backend->instance_) {
+    if (status != MC_STORE_OK || !instance_) {
         LOG(ERROR) << "External store initialization failed: " << plugin_path
                    << " status=" << status << " " << detail;
         return tl::unexpected(status == MC_STORE_OK ? ErrorCode::INTERNAL_ERROR
                                                     : ToError(status));
     }
     LOG(INFO) << "Initialized external store: " << plugin_path;
-    return backend;
+    return {};
 }
 
-tl::expected<void, ErrorCode> ExternalStoreBackend::Shutdown() {
+tl::expected<void, ErrorCode> PluginExternalStoreBackend::Shutdown() {
     if (!library_) return {};
     const auto status = instance_ ? api_->destroy(instance_) : MC_STORE_OK;
     instance_ = nullptr;
@@ -110,48 +164,7 @@ tl::expected<void, ErrorCode> ExternalStoreBackend::Shutdown() {
     return Checked(status);
 }
 
-tl::expected<ExternalStoreBackend::TaskHandle, ErrorCode>
-ExternalStoreBackend::BatchExistsAsync(const std::vector<ObjectKey>& keys) {
-    return Submit(&mc_store_plugin::exists_async, keys);
-}
-
-tl::expected<ExternalStoreBackend::TaskHandle, ErrorCode>
-ExternalStoreBackend::BatchRemoveAsync(const std::vector<ObjectKey>& keys) {
-    return Submit(&mc_store_plugin::remove_async, keys);
-}
-
-tl::expected<ExternalStoreBackend::TaskHandle, ErrorCode>
-ExternalStoreBackend::BatchGetAsync(
-    const std::vector<ObjectKey>& keys,
-    const std::vector<std::vector<Slice>>& slices) {
-    return Submit(&mc_store_plugin::get_async, keys, &slices);
-}
-
-tl::expected<ExternalStoreBackend::TaskHandle, ErrorCode>
-ExternalStoreBackend::BatchPutAsync(
-    const std::vector<ObjectKey>& keys,
-    const std::vector<std::vector<Slice>>& sources) {
-    return Submit(&mc_store_plugin::put_async, keys, &sources);
-}
-
-tl::expected<ExternalStoreBackend::TaskHandle, ErrorCode>
-ExternalStoreBackend::BatchGetRangesAsync(
-    const std::vector<ObjectKey>& keys,
-    const std::vector<std::vector<Slice>>& slices,
-    const std::vector<std::vector<size_t>>& offsets) {
-    return Submit(&mc_store_plugin::get_ranges_async, keys, &slices, &offsets);
-}
-
-tl::expected<ExternalStoreBackend::TaskHandle, ErrorCode>
-ExternalStoreBackend::BatchPutRangesAsync(
-    const std::vector<ObjectKey>& keys,
-    const std::vector<std::vector<Slice>>& sources,
-    const std::vector<std::vector<size_t>>& target_offsets) {
-    return Submit(&mc_store_plugin::put_ranges_async, keys, &sources,
-                  &target_offsets);
-}
-
-tl::expected<void, ErrorCode> ExternalStoreBackend::RegisterMemory(
+tl::expected<void, ErrorCode> PluginExternalStoreBackend::RegisterMemory(
     void* addr, size_t size, const std::string& /*location*/) {
     if (!instance_)
         return tl::unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
@@ -163,18 +176,18 @@ tl::expected<void, ErrorCode> ExternalStoreBackend::RegisterMemory(
         info.device_id));
 }
 
-tl::expected<void, ErrorCode> ExternalStoreBackend::UnregisterMemory(
+tl::expected<void, ErrorCode> PluginExternalStoreBackend::UnregisterMemory(
     void* addr) {
     if (!instance_)
         return tl::unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     return Checked(api_->unregister_memory(instance_, addr));
 }
 
-tl::expected<ExternalStoreBackend::TaskHandle, ErrorCode>
-ExternalStoreBackend::Submit(SubmitEntry submit,
-                             const std::vector<ObjectKey>& keys,
-                             const std::vector<std::vector<Slice>>* slices,
-                             const std::vector<std::vector<size_t>>* offsets) {
+tl::expected<PluginExternalStoreBackend::TaskHandle, ErrorCode>
+PluginExternalStoreBackend::Submit(
+    SubmitEntry submit, const std::vector<ObjectKey>& keys,
+    const std::vector<std::vector<Slice>>* slices,
+    const std::vector<std::vector<size_t>>* offsets) {
     if (!instance_)
         return tl::unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     if ((slices && keys.size() != slices->size()) ||
@@ -213,7 +226,7 @@ ExternalStoreBackend::Submit(SubmitEntry submit,
     return task.release();
 }
 
-std::vector<tl::expected<void, ErrorCode>> ExternalStoreBackend::Wait(
+std::vector<tl::expected<void, ErrorCode>> PluginExternalStoreBackend::Wait(
     TaskHandle handle, TaskOutput& output) {
     std::unique_ptr<Task> task(static_cast<Task*>(handle));
     const size_t count = task->entries.size();
@@ -246,4 +259,22 @@ std::vector<tl::expected<void, ErrorCode>> ExternalStoreBackend::Wait(
     }
     return results;
 }
+
+}  // namespace
+
+tl::expected<std::shared_ptr<ExternalStoreBackend>, ErrorCode>
+CreateExternalStoreBackend(const std::string& type,
+                           const ExternalStoreBackend::Options& options,
+                           const TenantId& tenant) {
+    std::shared_ptr<ExternalStoreBackend> backend;
+    if (type == "plugin") {
+        backend = std::make_shared<PluginExternalStoreBackend>();
+    } else {
+        return tl::unexpected(ErrorCode::NOT_SUPPORTED);
+    }
+    auto initialized = backend->Init(options, tenant);
+    if (!initialized) return tl::unexpected(initialized.error());
+    return backend;
+}
+
 }  // namespace mooncake

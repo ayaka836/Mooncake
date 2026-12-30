@@ -1,6 +1,5 @@
 #include "client_service.h"
 
-#include <unordered_map>
 #include <utility>
 #include <glog/logging.h>
 #include <ylt/struct_json/json_reader.h>
@@ -14,10 +13,10 @@ namespace mooncake {
 tl::expected<void, ErrorCode>
 Client::InitExternalStoreBackendFromEnvironment() {
     using Variables = ExternalStoreEnvironmentVariables;
-    const auto plugin_path =
-        Environ::ReadOr(Variables::MC_EXTERNAL_STORE_PLUGIN, std::string{});
-    if (plugin_path.empty()) return {};
-    std::unordered_map<std::string, std::string> options;
+    const auto type =
+        Environ::ReadOr(Variables::MC_EXTERNAL_STORE_BACKEND, std::string{});
+    if (type.empty()) return {};
+    ExternalStoreBackend::Options options;
     try {
         struct_json::from_json(
             options, Environ::ReadOr(Variables::MC_EXTERNAL_STORE_OPTIONS,
@@ -26,10 +25,13 @@ Client::InitExternalStoreBackendFromEnvironment() {
         LOG(ERROR) << "Invalid MC_EXTERNAL_STORE_OPTIONS: " << error.what();
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    auto backend =
-        ExternalStoreBackend::Open(plugin_path, options["config_path"],
-                                   TenantId(master_client_.tenant_id()));
-    if (!backend) return tl::unexpected(backend.error());
+    auto backend = CreateExternalStoreBackend(
+        type, options, TenantId(master_client_.tenant_id()));
+    if (!backend) {
+        LOG(ERROR) << "Cannot initialize external store " << type << ": "
+                   << backend.error();
+        return tl::unexpected(backend.error());
+    }
     external_store_backend_ = std::move(*backend);
     return {};
 }

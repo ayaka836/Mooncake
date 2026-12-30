@@ -2134,13 +2134,14 @@ TEST_F(RealClientTest, ReadsExternalCopyAfterNativeRemoval) {
 
     auto native = RealClient::create();
     {
-        ScopedEnvVar no_plugin("MC_EXTERNAL_STORE_PLUGIN");
+        ScopedEnvVar no_backend("MC_EXTERNAL_STORE_BACKEND");
         ASSERT_TRUE(native->setup_internal(config));
     }
     {
-        ScopedEnvVar plugin("MC_EXTERNAL_STORE_PLUGIN", EXTERNAL_TEST_LIBRARY);
+        ScopedEnvVar backend("MC_EXTERNAL_STORE_BACKEND", "plugin");
         ScopedEnvVar options("MC_EXTERNAL_STORE_OPTIONS",
-                             R"({"config_path":"test"})");
+                             R"({"config_path":"test","plugin_path":")"
+                             EXTERNAL_TEST_LIBRARY R"("})");
         ASSERT_TRUE(py_client_->setup_internal(config));
     }
 
@@ -2175,9 +2176,10 @@ TEST_F(RealClientTest, ExternalOnlyPutSessionOwnsAndReleasesItsKey) {
     auto config = MakeConfigDict("127.0.0.1", "0", "16MB");
     config[CONFIG_KEY_PROTOCOL] = "tcp";
     config[CONFIG_KEY_TENANT_ID] = "tenant";
-    ScopedEnvVar plugin("MC_EXTERNAL_STORE_PLUGIN", EXTERNAL_TEST_LIBRARY);
+    ScopedEnvVar backend("MC_EXTERNAL_STORE_BACKEND", "plugin");
     ScopedEnvVar options("MC_EXTERNAL_STORE_OPTIONS",
-                         R"({"config_path":"test"})");
+                         R"({"config_path":"test","plugin_path":")"
+                         EXTERNAL_TEST_LIBRARY R"("})");
     ASSERT_TRUE(py_client_->setup_internal(config));
 
     const std::string key = "external-only";
@@ -2213,9 +2215,10 @@ TEST_F(RealClientTest, FailedRangeRevokesNativeCopyWithoutPublishingIt) {
     auto config = MakeConfigDict("127.0.0.1", "16MB", "16MB");
     config[CONFIG_KEY_PROTOCOL] = "tcp";
     config[CONFIG_KEY_TENANT_ID] = "tenant";
-    ScopedEnvVar plugin("MC_EXTERNAL_STORE_PLUGIN", EXTERNAL_TEST_LIBRARY);
+    ScopedEnvVar backend("MC_EXTERNAL_STORE_BACKEND", "plugin");
     ScopedEnvVar options("MC_EXTERNAL_STORE_OPTIONS",
-                         R"({"config_path":"test"})");
+                         R"({"config_path":"test","plugin_path":")"
+                         EXTERNAL_TEST_LIBRARY R"("})");
     ASSERT_TRUE(py_client_->setup_internal(config));
 
     const std::vector<std::string> keys{"failed-range"};

@@ -10,24 +10,33 @@ namespace mooncake {
 namespace {
 const TenantId tenant("tenant");
 
+auto OpenPlugin(const std::string& path, const std::string& config,
+                const TenantId& tenant_id) {
+    return CreateExternalStoreBackend(
+        "plugin", {{"plugin_path", path}, {"config_path", config}}, tenant_id);
+}
+
+TEST(ExternalStoreBackendTest, RejectsUnknownBackendAndMissingOptions) {
+    EXPECT_EQ(CreateExternalStoreBackend("unknown", {}, tenant).error(),
+              ErrorCode::NOT_SUPPORTED);
+    EXPECT_EQ(CreateExternalStoreBackend("plugin", {}, tenant).error(),
+              ErrorCode::INVALID_PARAMS);
+}
+
 TEST(ExternalStoreBackendTest, OpenRequiresValidConfigurationAndFunctions) {
-    EXPECT_FALSE(ExternalStoreBackend::Open("", "test", tenant));
-    EXPECT_FALSE(ExternalStoreBackend::Open(
-        "/missing/external-store-test-library", "test", tenant));
+    EXPECT_FALSE(OpenPlugin("", "test", tenant));
     EXPECT_FALSE(
-        ExternalStoreBackend::Open(EXTERNAL_TEST_LIBRARY, "bad", tenant));
+        OpenPlugin("/missing/external-store-test-library", "test", tenant));
+    EXPECT_FALSE(OpenPlugin(EXTERNAL_TEST_LIBRARY, "bad", tenant));
     setenv("MC_TEST_ABI_FAULT", "incomplete", 1);
-    auto missing =
-        ExternalStoreBackend::Open(EXTERNAL_TEST_LIBRARY, "test", tenant);
+    auto missing = OpenPlugin(EXTERNAL_TEST_LIBRARY, "test", tenant);
     unsetenv("MC_TEST_ABI_FAULT");
     ASSERT_FALSE(missing);
     EXPECT_EQ(missing.error(), ErrorCode::NOT_SUPPORTED);
 }
 
 TEST(ExternalStoreBackendTest, DispatchesWholeAndRangeIOToPluginCallbacks) {
-    auto backend =
-        ExternalStoreBackend::Open(EXTERNAL_TEST_LIBRARY, "test", tenant)
-            .value();
+    auto backend = OpenPlugin(EXTERNAL_TEST_LIBRARY, "test", tenant).value();
     char byte{};
     const std::vector<Slice> slices{{&byte, 1}};
     ExternalStoreBackend::TaskOutput output;
@@ -67,8 +76,7 @@ TEST(ExternalStoreBackendTest, DispatchesWholeAndRangeIOToPluginCallbacks) {
 
 TEST(ExternalStoreBackendTest, SharedKeyCallbackDistinguishesQueryAndRemove) {
     setenv("MC_TEST_SHARED_KEY_CALLBACK", "1", 1);
-    auto opened =
-        ExternalStoreBackend::Open(EXTERNAL_TEST_LIBRARY, "test", tenant);
+    auto opened = OpenPlugin(EXTERNAL_TEST_LIBRARY, "test", tenant);
     unsetenv("MC_TEST_SHARED_KEY_CALLBACK");
     ASSERT_TRUE(opened);
     auto backend = std::move(*opened);
@@ -103,9 +111,7 @@ TEST(ExternalStoreBackendTest, SharedKeyCallbackDistinguishesQueryAndRemove) {
 }
 
 TEST(ExternalStoreBackendTest, BatchMissingIsAQueryError) {
-    auto backend =
-        ExternalStoreBackend::Open(EXTERNAL_TEST_LIBRARY, "test", tenant)
-            .value();
+    auto backend = OpenPlugin(EXTERNAL_TEST_LIBRARY, "test", tenant).value();
     auto query = backend->BatchExistsAsync({"batch-missing"});
     ASSERT_TRUE(query);
     ExternalStoreBackend::TaskOutput output;
@@ -116,9 +122,7 @@ TEST(ExternalStoreBackendTest, BatchMissingIsAQueryError) {
 }
 
 TEST(ExternalStoreBackendTest, GuardConsumesTaskBeforeShutdown) {
-    auto backend =
-        ExternalStoreBackend::Open(EXTERNAL_TEST_LIBRARY, "test", tenant)
-            .value();
+    auto backend = OpenPlugin(EXTERNAL_TEST_LIBRARY, "test", tenant).value();
     {
         auto task = backend->BatchExistsAsync(
             {std::string("a\0b", 3), "missing", "failed"});
@@ -133,13 +137,16 @@ TEST(ExternalStoreBackendTest, GuardConsumesTaskBeforeShutdown) {
 TEST(ExternalStoreBackendTest, GuardCanWaitAfterClientDestruction) {
     EmbeddedMaster master;
     ASSERT_TRUE(master.Start(InProcMasterConfig{}));
-    setenv("MC_EXTERNAL_STORE_PLUGIN", EXTERNAL_TEST_LIBRARY, 1);
-    setenv("MC_EXTERNAL_STORE_OPTIONS", R"({"config_path":"test"})", 1);
+    setenv("MC_EXTERNAL_STORE_BACKEND", "plugin", 1);
+    const std::string options =
+        R"({"config_path":"test","plugin_path":")" EXTERNAL_TEST_LIBRARY
+        R"("})";
+    setenv("MC_EXTERNAL_STORE_OPTIONS", options.c_str(), 1);
     auto client =
         Client::Create("127.0.0.1", "P2PHANDSHAKE", "tcp", std::nullopt,
                        master.master_address(), nullptr, {}, tenant.value());
     unsetenv("MC_EXTERNAL_STORE_OPTIONS");
-    unsetenv("MC_EXTERNAL_STORE_PLUGIN");
+    unsetenv("MC_EXTERNAL_STORE_BACKEND");
     ASSERT_TRUE(client);
     auto guard = (*client)->BatchRemoveExternalAsync(
         {std::string("r\0m", 3), "missing", "failed"});
