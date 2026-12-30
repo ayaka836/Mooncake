@@ -489,6 +489,34 @@ void CompleteExternalRemove(
     }
 }
 
+// Only two confirmed misses constitute a miss. A hit wins over backend errors.
+void CompleteExternalQuery(
+    tl::expected<ExternalStoreTaskGuard, ErrorCode>& submission,
+    std::span<tl::expected<bool, ErrorCode>> results,
+    std::vector<size_t>* external_only_indices = nullptr) {
+    if (!submission) {
+        for (auto& result : results) {
+            if (result && !*result) result = tl::unexpected(submission.error());
+        }
+        return;
+    }
+    ExternalStoreBackend::TaskOutput output;
+    auto statuses = submission->Wait(output);
+    for (size_t i = 0; i < results.size(); ++i) {
+        if (!statuses[i]) {
+            if (results[i] && !*results[i]) {
+                results[i] = tl::unexpected(statuses[i].error());
+            }
+        } else if (output.exists[i] &&
+                   (results[i] ? !*results[i]
+                               : results[i].error() !=
+                                     ErrorCode::INVALID_PARAMS)) {
+            results[i] = true;
+            if (external_only_indices) external_only_indices->push_back(i);
+        }
+    }
+}
+
 }  // namespace
 
 [[nodiscard]] size_t CalculateSliceSize(const std::vector<Slice>& slices) {
@@ -4887,13 +4915,10 @@ tl::expected<bool, ErrorCode> Client::IsExist(const std::string& key,
     if (!external_store_backend_) return master_client_.ExistKey(key);
     auto submitted = BatchExistsExternalAsync({key});
     auto result = master_client_.ExistKey(key);
-    if (!submitted) return result;
-    ExternalStoreBackend::TaskOutput output;
-    auto statuses = submitted->Wait(output);
-    if (statuses.front() && output.exists.front()) {
-        if (external_only_hit) *external_only_hit = !result.value_or(false);
-        return true;
-    }
+    const bool native_hit = result.value_or(false);
+    CompleteExternalQuery(submitted, std::span(&result, 1));
+    if (external_only_hit)
+        *external_only_hit = !native_hit && result.value_or(false);
     return result;
 }
 
@@ -4916,16 +4941,9 @@ std::vector<tl::expected<bool, ErrorCode>> Client::BatchIsExist(
         response.assign(keys.size(), tl::unexpected(ErrorCode::RPC_FAIL));
     }
 
-    if (!submitted) return response;
-    ExternalStoreBackend::TaskOutput output;
-    auto statuses = submitted->Wait(output);
-    for (size_t i = 0; i < keys.size(); ++i) {
-        if (statuses[i] && output.exists[i]) {
-            if (external_only_indices && !response[i].value_or(false)) {
-                external_only_indices->push_back(i);
-            }
-            response[i] = true;
-        }
+    if (external_store_backend_ && !keys.empty()) {
+        CompleteExternalQuery(submitted, std::span(response),
+                              external_only_indices);
     }
     return response;
 }

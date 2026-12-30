@@ -163,6 +163,36 @@ TEST(ExternalStoreBackendTest, GuardConsumesTaskBeforeShutdown) {
     EXPECT_FALSE(backend->BatchExistsAsync({"closed"}));
 }
 
+TEST(ExternalStoreBackendTest, ClientMergesQueryResultsPerKey) {
+    EmbeddedMaster master;
+    ASSERT_TRUE(master.Start(InProcMasterConfig{}));
+    setenv("MC_EXTERNAL_STORE_BACKEND", "plugin", 1);
+    const std::string options =
+        R"({"config_path":"test","plugin_path":")" EXTERNAL_TEST_LIBRARY
+        R"("})";
+    setenv("MC_EXTERNAL_STORE_OPTIONS", options.c_str(), 1);
+    auto created =
+        Client::Create("127.0.0.1", "P2PHANDSHAKE", "tcp", std::nullopt,
+                       master.master_address(), nullptr, {}, tenant.value());
+    unsetenv("MC_EXTERNAL_STORE_OPTIONS");
+    unsetenv("MC_EXTERNAL_STORE_BACKEND");
+    ASSERT_TRUE(created);
+    auto client = *created;
+    EXPECT_FALSE(client->IsExist("failed"));
+    const std::vector<std::string> keys{"missing", "failed",
+                                        std::string("a\0b", 3)};
+    std::vector<size_t> external_only;
+    const auto hits = client->BatchIsExist(keys, &external_only);
+    ASSERT_EQ(hits.size(), keys.size());
+    EXPECT_FALSE(hits[0].value_or(true));
+    EXPECT_FALSE(hits[1]);
+    EXPECT_TRUE(hits[2].value_or(false));
+    EXPECT_EQ(external_only, (std::vector<size_t>{2}));
+    // The test plugin rejects batches larger than three on submission.
+    const std::vector<std::string> rejected{"a", "b", "c", "d"};
+    EXPECT_FALSE(client->BatchIsExist(rejected).front());
+}
+
 TEST(ExternalStoreBackendTest, GuardCanWaitAfterClientDestruction) {
     EmbeddedMaster master;
     ASSERT_TRUE(master.Start(InProcMasterConfig{}));
