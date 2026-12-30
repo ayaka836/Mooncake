@@ -179,18 +179,48 @@ TEST(ExternalStoreBackendTest, ClientMergesQueryResultsPerKey) {
     ASSERT_TRUE(created);
     auto client = *created;
     EXPECT_FALSE(client->IsExist("failed"));
+    EXPECT_FALSE(client->ProbeKey("failed"));
+    auto invalid_probe = client->BatchProbeKey(
+        {"missing", std::string("a\0b", 3)}, {ProbeLeaseMode::LastHitOnly, 3});
+    ASSERT_EQ(invalid_probe.size(), 2);
+    EXPECT_EQ(invalid_probe[1].error(), ErrorCode::INVALID_PARAMS);
     const std::vector<std::string> keys{"missing", "failed",
                                         std::string("a\0b", 3)};
     std::vector<size_t> external_only;
-    const auto hits = client->BatchIsExist(keys, &external_only);
-    ASSERT_EQ(hits.size(), keys.size());
-    EXPECT_FALSE(hits[0].value_or(true));
-    EXPECT_FALSE(hits[1]);
-    EXPECT_TRUE(hits[2].value_or(false));
+    for (const auto& hits : {client->BatchIsExist(keys, &external_only),
+                             client->BatchProbeKey(keys, {})}) {
+        ASSERT_EQ(hits.size(), keys.size());
+        EXPECT_FALSE(hits[0].value_or(true));
+        EXPECT_FALSE(hits[1]);
+        EXPECT_TRUE(hits[2].value_or(false));
+    }
     EXPECT_EQ(external_only, (std::vector<size_t>{2}));
     // The test plugin rejects batches larger than three on submission.
     const std::vector<std::string> rejected{"a", "b", "c", "d"};
-    EXPECT_FALSE(client->BatchIsExist(rejected).front());
+    EXPECT_FALSE(client->BatchProbeKey(rejected, {}).front());
+
+    char data[] = "data";
+    auto write = client->BatchPutExternalAsync({"external"}, {{{data, 4}}});
+    ASSERT_TRUE(write);
+    ExternalStoreBackend::TaskOutput output;
+    ASSERT_TRUE(write->Wait(output).at(0));
+    char dest[] = "?????";
+    std::vector<Slice> slices{{dest, 5}};
+    ASSERT_TRUE(client->Get("external", slices));
+    EXPECT_STREQ(dest, "data?");
+    dest[0] = '?';
+    char missing{};
+    std::unordered_map<std::string, std::vector<Slice>> targets{
+        {"missing", {{&missing, 1}}}, {"external", slices}};
+    auto reads = client->BatchGet(
+        {"missing", "external", "no-buffer", "external"}, targets);
+    ASSERT_EQ(reads.size(), 4);
+    EXPECT_FALSE(reads[0]);
+    EXPECT_TRUE(reads[1]);
+    ASSERT_FALSE(reads[2]);
+    EXPECT_EQ(reads[2].error(), ErrorCode::INVALID_PARAMS);
+    EXPECT_TRUE(reads[3]);
+    EXPECT_STREQ(dest, "data?");
 }
 
 TEST(ExternalStoreBackendTest, GuardCanWaitAfterClientDestruction) {

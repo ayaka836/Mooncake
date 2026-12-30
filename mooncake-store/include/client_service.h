@@ -402,6 +402,11 @@ class Client {
     std::vector<tl::expected<ExternalObjectInfo, ErrorCode>> BatchQueryExternal(
         const std::vector<ObjectKey>& keys);
 
+    // Read complete objects and return the byte count for each destination.
+    std::vector<tl::expected<int64_t, ErrorCode>> BatchGetExternal(
+        const std::vector<ObjectKey>& keys,
+        const std::vector<std::vector<Slice>>& targets);
+
     /**
      * @brief Submits complete-object reads to the external backend. No Master
      * RPC. The guard keeps the backend alive. Keep target memory and its

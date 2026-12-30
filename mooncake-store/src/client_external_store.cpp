@@ -42,6 +42,26 @@ bool Client::ShouldGetFromExternalStore(ErrorCode query_error) const {
             query_error == ErrorCode::REPLICA_IS_NOT_READY);
 }
 
+std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchGetExternal(
+    const std::vector<ObjectKey>& keys,
+    const std::vector<std::vector<Slice>>& targets) {
+    auto submitted = BatchGetExternalAsync(keys, targets);
+    if (!submitted) {
+        return {keys.size(), tl::unexpected(submitted.error())};
+    }
+    ExternalStoreBackend::TaskOutput output;
+    auto statuses = submitted->Wait(output);
+    std::vector<tl::expected<int64_t, ErrorCode>> results(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (statuses[i]) {
+            results[i] = static_cast<int64_t>(output.actual_sizes[i]);
+        } else {
+            results[i] = tl::unexpected(statuses[i].error());
+        }
+    }
+    return results;
+}
+
 tl::expected<ExternalStoreTaskGuard, ErrorCode> Client::BatchGetExternalAsync(
     const std::vector<ObjectKey>& keys,
     const std::vector<std::vector<Slice>>& targets) {

@@ -2158,11 +2158,30 @@ TEST_F(RealClientTest, ReadsExternalCopyAfterNativeRemoval) {
     // Only the plugin still has the object after the native client removes it.
     ASSERT_EQ(native->remove(key, /*force=*/true), 0);
     ASSERT_EQ(native->isExist(key), 0);
+    ASSERT_EQ(native->probeKey(key), 0);
+    EXPECT_EQ(py_client_->probeKey(key), 1);
     EXPECT_EQ(py_client_->batchIsExist({"missing", key}),
+              (std::vector<int>{0, 1}));
+    EXPECT_EQ(py_client_->batchProbeKey({"missing", key}),
               (std::vector<int>{0, 1}));
 
     std::string dest(value.size() + 1, '?');
     ASSERT_EQ(py_client_->register_buffer(dest.data(), dest.size()), 0);
+    EXPECT_EQ(py_client_->get_into(key, dest.data(), dest.size()),
+              static_cast<int64_t>(value.size()));
+    EXPECT_EQ(dest, value + '?');
+    dest[0] = '?';
+    ASSERT_EQ(native->put("native", std::span<const char>(value)), 0);
+    auto copies = py_client_->batch_get_buffer({key, "missing", "native", key});
+    ASSERT_EQ(copies.size(), 4);
+    EXPECT_EQ(copies[1], nullptr);
+    for (size_t i : {0, 2, 3}) {
+        ASSERT_NE(copies[i], nullptr);
+        EXPECT_EQ(std::string(static_cast<const char*>(copies[i]->ptr()),
+                              copies[i]->size()),
+                  value);
+    }
+    EXPECT_NE(copies[0]->ptr(), copies[3]->ptr());
     EXPECT_EQ(py_client_->batch_get_into({key}, {dest.data()}, {dest.size()}),
               std::vector<int64_t>{static_cast<int64_t>(value.size())});
     EXPECT_EQ(dest, value + '?');
