@@ -7924,7 +7924,7 @@ std::vector<std::pair<size_t, tl::expected<bool, ErrorCode>>>
 RealClient::check_external_get_candidates(
     const std::vector<ObjectKey> &keys,
     const std::vector<tl::expected<QueryResult, ErrorCode>> &query_results) {
-    if (!client_->HasExternalStoreBackend()) return {};
+    if (!client_->SupportsExternalRangeRead()) return {};
     std::vector<ObjectKey> external_keys;
     std::vector<std::pair<size_t, tl::expected<bool, ErrorCode>>> results;
     for (size_t i = 0; i < keys.size(); ++i) {

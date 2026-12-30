@@ -375,6 +375,11 @@ class Client {
         return external_store_backend_ != nullptr;
     }
 
+    bool SupportsExternalRangeRead() const {
+        return external_store_backend_ &&
+               external_store_backend_->Capabilities().supports_range_read;
+    }
+
     /**
      * @brief Checks whether a failed Master query can use external storage.
      * @param query_error Error returned by the Master query.

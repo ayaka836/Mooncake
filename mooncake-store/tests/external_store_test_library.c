@@ -164,24 +164,58 @@ static int32_t destroy(void* instance) {
     free(instance);
     return pending ? MC_STORE_INTERNAL : MC_STORE_OK;
 }
-#define TEST_PLUGIN(remove_callback, put_ranges_callback) \
-    {                                                     \
-        .create = create,                                 \
-        .destroy = destroy,                               \
-        .register_memory = reg,                           \
-        .unregister_memory = unreg,                       \
-        .put_async = put,                                 \
-        .put_ranges_async = put_ranges_callback,          \
-        .remove_async = remove_callback,                  \
-        .exists_async = exists,                           \
-        .get_async = get,                                 \
-        .get_ranges_async = get_ranges,                   \
-        .wait = wait_task,                                \
+#define FULL_CAPS                                                       \
+    (MC_STORE_CAP_HOST_MEMORY | MC_STORE_CAP_DEVICE_MEMORY |            \
+     MC_STORE_CAP_RANGE_READ | MC_STORE_CAP_RANGE_WRITE |               \
+     MC_STORE_CAP_MEMORY_REG)
+#define TEST_PLUGIN(ver, bytes, caps, reg_cb, unreg_cb, rm_cb, get_r, put_r) \
+    {                                                                        \
+        .abi_version = ver,                                                  \
+        .struct_size = bytes,                                                \
+        .capabilities = caps,                                                \
+        .create = create,                                                    \
+        .destroy = destroy,                                                  \
+        .register_memory = reg_cb,                                           \
+        .unregister_memory = unreg_cb,                                       \
+        .put_async = put,                                                    \
+        .put_ranges_async = put_r,                                           \
+        .remove_async = rm_cb,                                               \
+        .exists_async = exists,                                              \
+        .get_async = get,                                                    \
+        .get_ranges_async = get_r,                                           \
+        .wait = wait_task,                                                   \
     }
 const mc_store_plugin* mooncake_external_store_get_api(void) {
-    static const mc_store_plugin valid = TEST_PLUGIN(remove_keys, put_ranges);
-    static const mc_store_plugin incomplete = TEST_PLUGIN(remove_keys, NULL);
-    static const mc_store_plugin shared_keys = TEST_PLUGIN(exists, put_ranges);
-    if (getenv("MC_TEST_ABI_FAULT")) return &incomplete;
+    static const mc_store_plugin valid =
+        TEST_PLUGIN(MC_STORE_ABI_VERSION, sizeof(mc_store_plugin), FULL_CAPS,
+                    reg, unreg, remove_keys, get_ranges, put_ranges);
+    static const mc_store_plugin incomplete =
+        TEST_PLUGIN(MC_STORE_ABI_VERSION, sizeof(mc_store_plugin), FULL_CAPS,
+                    reg, unreg, remove_keys, get_ranges, NULL);
+    static const mc_store_plugin shared_keys =
+        TEST_PLUGIN(MC_STORE_ABI_VERSION, sizeof(mc_store_plugin), FULL_CAPS,
+                    reg, unreg, exists, get_ranges, put_ranges);
+    static const mc_store_plugin wrong_version =
+        TEST_PLUGIN(2, sizeof(mc_store_plugin), FULL_CAPS, reg, unreg,
+                    remove_keys, get_ranges, put_ranges);
+    static const mc_store_plugin truncated =
+        TEST_PLUGIN(MC_STORE_ABI_VERSION, offsetof(mc_store_plugin, wait),
+                    FULL_CAPS, reg, unreg, remove_keys, get_ranges, put_ranges);
+    static const mc_store_plugin host =
+        TEST_PLUGIN(MC_STORE_ABI_VERSION, sizeof(mc_store_plugin),
+                    MC_STORE_CAP_HOST_MEMORY, NULL, NULL, remove_keys, NULL,
+                    NULL);
+    static const mc_store_plugin device =
+        TEST_PLUGIN(MC_STORE_ABI_VERSION, sizeof(mc_store_plugin),
+                    MC_STORE_CAP_DEVICE_MEMORY, NULL, NULL, remove_keys, NULL,
+                    NULL);
+    const char* mode = getenv("MC_TEST_ABI_FAULT");
+    if (mode) {
+        if (!strcmp(mode, "version")) return &wrong_version;
+        if (!strcmp(mode, "size")) return &truncated;
+        if (!strcmp(mode, "host")) return &host;
+        if (!strcmp(mode, "device")) return &device;
+        return &incomplete;
+    }
     return getenv("MC_TEST_SHARED_KEY_CALLBACK") ? &shared_keys : &valid;
 }

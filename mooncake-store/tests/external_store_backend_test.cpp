@@ -28,11 +28,40 @@ TEST(ExternalStoreBackendTest, OpenRequiresValidConfigurationAndFunctions) {
     EXPECT_FALSE(
         OpenPlugin("/missing/external-store-test-library", "test", tenant));
     EXPECT_FALSE(OpenPlugin(EXTERNAL_TEST_LIBRARY, "bad", tenant));
-    setenv("MC_TEST_ABI_FAULT", "incomplete", 1);
-    auto missing = OpenPlugin(EXTERNAL_TEST_LIBRARY, "test", tenant);
+    for (auto fault : {"incomplete", "version", "size"}) {
+        setenv("MC_TEST_ABI_FAULT", fault, 1);
+        auto missing = OpenPlugin(EXTERNAL_TEST_LIBRARY, "test", tenant);
+        unsetenv("MC_TEST_ABI_FAULT");
+        ASSERT_FALSE(missing) << fault;
+        EXPECT_EQ(missing.error(), ErrorCode::NOT_SUPPORTED);
+    }
+}
+
+TEST(ExternalStoreBackendTest, HostOnlyPluginOmitsRegistrationAndRanges) {
+    setenv("MC_TEST_ABI_FAULT", "host", 1);
+    auto opened = OpenPlugin(EXTERNAL_TEST_LIBRARY, "test", tenant);
     unsetenv("MC_TEST_ABI_FAULT");
-    ASSERT_FALSE(missing);
-    EXPECT_EQ(missing.error(), ErrorCode::NOT_SUPPORTED);
+    ASSERT_TRUE(opened);
+    auto backend = *opened;
+    const auto caps = backend->Capabilities();
+    EXPECT_TRUE(caps.supports_host_memory);
+    EXPECT_FALSE(caps.supports_device_memory);
+    EXPECT_FALSE(caps.requires_memory_registration);
+    char data{};
+    ASSERT_TRUE(backend->RegisterMemory(&data, 1, "*"));
+    EXPECT_EQ(
+        backend->BatchPutRangesAsync({"key"}, {{{&data, 1}}}, {{0}}).error(),
+        ErrorCode::NOT_SUPPORTED);
+    EXPECT_EQ(
+        backend->BatchGetRangesAsync({"key"}, {{{&data, 1}}}, {{0}}).error(),
+        ErrorCode::NOT_SUPPORTED);
+    EXPECT_TRUE(backend->UnregisterMemory(&data));
+
+    setenv("MC_TEST_ABI_FAULT", "device", 1);
+    auto device_only = OpenPlugin(EXTERNAL_TEST_LIBRARY, "test", tenant).value();
+    unsetenv("MC_TEST_ABI_FAULT");
+    EXPECT_EQ(device_only->BatchPutAsync({"key"}, {{{&data, 1}}}).error(),
+              ErrorCode::NOT_SUPPORTED);
 }
 
 TEST(ExternalStoreBackendTest, DispatchesWholeAndRangeIOToPluginCallbacks) {

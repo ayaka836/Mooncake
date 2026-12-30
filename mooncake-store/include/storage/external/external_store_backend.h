@@ -13,6 +13,18 @@
 
 namespace mooncake {
 
+struct ExternalStoreCapabilities {
+    bool supports_host_memory = false;
+    bool supports_device_memory = false;
+    bool supports_range_read = false;
+    bool supports_range_write = false;
+    bool requires_memory_registration = false;
+
+    bool SupportsMemory(bool device) const {
+        return device ? supports_device_memory : supports_host_memory;
+    }
+};
+
 /**
  * @brief Keyed storage accessed independently of Master replicas.
  *
@@ -38,6 +50,9 @@ class ExternalStoreBackend {
     virtual ~ExternalStoreBackend() = default;
     ExternalStoreBackend(const ExternalStoreBackend&) = delete;
     ExternalStoreBackend& operator=(const ExternalStoreBackend&) = delete;
+
+    // Stable for the lifetime of an initialized instance.
+    virtual ExternalStoreCapabilities Capabilities() const = 0;
 
     // The factory initializes each instance once before sharing it.
     virtual tl::expected<void, ErrorCode> Init(const Options& options,
